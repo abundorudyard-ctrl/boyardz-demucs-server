@@ -1,5 +1,5 @@
 fastapi>=0.110
 uvicorn[standard]>=0.27
 python-multipart>=0.0.9
-demucs>=4.0.1
-numphy==2.2.6
+demucs==4.0.1
+numpy==1.26.4
