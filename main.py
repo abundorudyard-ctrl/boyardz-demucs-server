@@ -3,9 +3,12 @@ import uuid
 import shutil
 import subprocess
 import threading
+import tempfile
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import numpy as np
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -46,6 +49,7 @@ def health():
         "status": "ok",
         "engine": "Demucs",
         "stems": ["vocals", "drums", "bass", "other"],
+        "audio_analysis": ["/analyze-beats"],
     }
 
 
@@ -58,6 +62,151 @@ def log_tail(path, limit=2500):
             return stream.read().decode("utf-8", errors="replace")
     except Exception:
         return ""
+
+
+
+def _audio_onset_envelope(audio_path, sample_rate=11025, hop=256):
+    """Decode mono audio and calculate a lightweight spectral-flux onset envelope."""
+    command = [
+        "ffmpeg", "-v", "error", "-i", str(audio_path), "-vn",
+        "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "pipe:1"
+    ]
+    try:
+        decoded = subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Audio decoding timed out.")
+    except subprocess.CalledProcessError as error:
+        raise HTTPException(400, "Could not decode audio: " + error.stderr.decode(errors="replace")[-500:])
+
+    audio = np.frombuffer(decoded.stdout, dtype=np.float32)
+    if audio.size < sample_rate * 5:
+        raise HTTPException(400, "Audio must be at least 5 seconds long.")
+
+    # Windowed FFT frames. This is intentionally lightweight and does not load a
+    # neural model, so it can run alongside the existing service on small RAM.
+    frame = 2048
+    if audio.size < frame:
+        raise HTTPException(400, "Audio is too short for beat analysis.")
+    starts = np.arange(0, audio.size - frame, hop, dtype=np.int64)
+    window = np.hanning(frame).astype(np.float32)
+    spectra = np.empty((frame // 2 + 1, starts.size), dtype=np.float32)
+    for i, start in enumerate(starts):
+        spectra[:, i] = np.abs(np.fft.rfft(audio[start:start + frame] * window))
+    # Positive spectral changes emphasize attacks rather than sustained notes.
+    diff = np.diff(spectra, axis=1)
+    diff[diff < 0] = 0
+    onset = np.sqrt(np.mean(diff * diff, axis=0)).astype(np.float64)
+    if onset.size < 20 or not np.any(onset):
+        raise HTTPException(422, "No reliable rhythmic attacks were detected.")
+    onset -= np.mean(onset)
+    onset /= (np.std(onset) + 1e-9)
+    return onset, hop / sample_rate, audio.size / sample_rate
+
+
+def _track_beats(onset, frame_seconds, duration):
+    """Estimate a global tempo and locally refine beat locations from onsets."""
+    # Search 60-200 BPM; autocorrelation is computed only over the onset envelope.
+    min_lag = max(1, int(round(60.0 / 200.0 / frame_seconds)))
+    max_lag = min(len(onset) - 2, int(round(60.0 / 60.0 / frame_seconds)))
+    if max_lag <= min_lag:
+        raise HTTPException(422, "Not enough audio for tempo estimation.")
+    fft_size = 1 << (2 * len(onset) - 1).bit_length()
+    spectrum = np.fft.rfft(onset, n=fft_size)
+    corr = np.fft.irfft(spectrum * np.conjugate(spectrum), n=fft_size)[:len(onset)]
+    region = corr[min_lag:max_lag + 1]
+    # Prefer a stable pulse; octave alternatives remain possible and are returned
+    # with a confidence score for the app to let the musician correct.
+    peak_lag = min_lag + int(np.argmax(region))
+    beat_period = peak_lag * frame_seconds
+    bpm = 60.0 / beat_period
+
+    # Find the phase that best places beats on the onset envelope.
+    phases = np.arange(peak_lag)
+    phase_scores = np.array([np.sum(onset[p::peak_lag]) for p in phases])
+    phase = int(np.argmax(phase_scores))
+    expected = np.arange(phase, len(onset), peak_lag, dtype=np.int64)
+    radius = max(1, int(round(0.10 / frame_seconds)))
+    refined = []
+    for idx in expected:
+        lo, hi = max(0, idx-radius), min(len(onset), idx+radius+1)
+        refined.append(lo + int(np.argmax(onset[lo:hi])))
+    # Remove duplicate peaks introduced by adjacent search windows.
+    beat_times = []
+    min_gap = int(0.55 * peak_lag)
+    for idx in refined:
+        t = idx * frame_seconds
+        if t >= duration:
+            continue
+        if not beat_times or t - beat_times[-1] >= min_gap * frame_seconds:
+            beat_times.append(round(t, 4))
+    if len(beat_times) < 4:
+        raise HTTPException(422, "Could not find enough stable beats. Try a clearer recording.")
+    strength = float(np.clip((np.std(onset) / (np.mean(np.abs(onset)) + 1e-6)) / 3, 0, 1))
+    return bpm, beat_times, strength
+
+
+@app.post("/analyze-beats")
+def analyze_beats(
+    file: UploadFile = File(...),
+    time_signature: str = Form("4/4"),
+    downbeat_offset: float = Form(0.0),
+):
+    """Return estimated beat timestamps. Meter and bar-1 offset are musician inputs."""
+    suffix = Path(file.filename or "audio.mp3").suffix.lower()
+    if suffix not in {".mp3", ".wav", ".m4a", ".flac", ".ogg"}:
+        raise HTTPException(400, "Unsupported audio format")
+    if time_signature not in {"2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "9/8", "12/8"}:
+        raise HTTPException(400, "Unsupported time signature")
+    if not -10 <= downbeat_offset <= 10:
+        raise HTTPException(400, "downbeat_offset must be between -10 and 10 seconds")
+
+    with tempfile.TemporaryDirectory(prefix="boyardz-beats-") as temp_dir:
+        audio_path = Path(temp_dir) / ("source" + suffix)
+        total = 0
+        with audio_path.open("wb") as target:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "Audio file exceeds the 150 MB limit.")
+                target.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "The uploaded audio file is empty.")
+        onset, frame_seconds, duration = _audio_onset_envelope(audio_path)
+        bpm, beat_times, confidence = _track_beats(onset, frame_seconds, duration)
+
+    numerator, denominator = map(int, time_signature.split("/"))
+    # For compound meters such as 6/8, count eighth-note pulses, not dotted beats.
+    beats_per_bar = numerator if denominator == 8 else numerator
+    offset = float(downbeat_offset)
+    bars = []
+    for i, beat_time in enumerate(beat_times):
+        shifted = beat_time - offset
+        if shifted < 0:
+            continue
+        bar_number = (i // beats_per_bar) + 1
+        beat_number = (i % beats_per_bar) + 1
+        bars.append({"time": beat_time, "bar": bar_number, "beat": beat_number})
+
+    return {
+        "bpm": round(bpm, 2),
+        "time_signature": time_signature,
+        "meter_source": "user_selected",
+        "downbeat_offset": offset,
+        "duration": round(duration, 3),
+        "confidence": round(confidence, 3),
+        "beat_times": beat_times,
+        "bars": bars,
+        "notes": [
+            "BPM and beat positions are audio estimates; confirm against the recording.",
+            "Time signature is selected by the musician, not automatically inferred.",
+            "Set the correct Bar 1 offset before using bar numbers for live performance.",
+            "This lightweight tracker estimates a mostly steady tempo; tempo changes need a future variable-tempo tracker."
+        ]
+    }
 
 
 @app.post("/separate")
