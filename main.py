@@ -264,7 +264,7 @@ def separate(file: UploadFile = File(...)):
             "python", "-m", "demucs",
             "-n", MODEL,
             "--device", "cpu",
-            "--segment", "1.5",
+            "--segment", "1",
             "--overlap", "0.1",
             "--shifts", "1",
             "-j", "1",
