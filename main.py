@@ -34,7 +34,7 @@ app.add_middleware(
 
 app.mount("/files", StaticFiles(directory=OUTPUTS), name="files")
 
-MODEL = "mdx"
+MODEL = "mdx_q"
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 PROCESS_TIMEOUT_SECONDS = 60 * 60
 
@@ -264,7 +264,7 @@ def separate(file: UploadFile = File(...)):
             "python", "-m", "demucs",
             "-n", MODEL,
             "--device", "cpu",
-            "--segment", "1",
+            "--segment", "2",
             "--overlap", "0.1",
             "--shifts", "1",
             "-j", "1",
