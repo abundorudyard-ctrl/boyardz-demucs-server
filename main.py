@@ -34,7 +34,7 @@ app.add_middleware(
 
 app.mount("/files", StaticFiles(directory=OUTPUTS), name="files")
 
-MODEL = "htdemucs"
+MODEL = "mdx"
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 PROCESS_TIMEOUT_SECONDS = 60 * 60
 
