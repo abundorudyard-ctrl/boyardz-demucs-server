@@ -1,11 +1,3 @@
-import os
-import uuid
-import shutil
-import subprocess
-import threading
-import tempfile
-from pathlib import Path
-
 import numpy as np
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
@@ -34,7 +26,7 @@ app.add_middleware(
 
 app.mount("/files", StaticFiles(directory=OUTPUTS), name="files")
 
-MODEL = "mdx_q"
+MODEL = "htdemucs"
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 PROCESS_TIMEOUT_SECONDS = 60 * 60
 
@@ -342,36 +334,3 @@ def separate(file: UploadFile = File(...)):
             shutil.rmtree(dest, ignore_errors=True)
 
         BUSY.release()
-
-
-import importlib.metadata
-from pathlib import Path
-
-@app.get("/diagnostics")
-def diagnostics():
-    def read_value(path):
-        try:
-            return Path(path).read_text().strip()
-        except Exception:
-            return "unavailable"
-
-    packages = {}
-    for package in ("torch", "demucs", "numpy", "fastapi"):
-        try:
-            packages[package] = importlib.metadata.version(package)
-        except Exception:
-            packages[package] = "unknown"
-
-    return {
-        "packages": packages,
-        "memory_current_bytes": read_value(
-            "/sys/fs/cgroup/memory.current"
-        ),
-        "memory_peak_bytes": read_value(
-            "/sys/fs/cgroup/memory.peak"
-        ),
-        "memory_limit_bytes": read_value(
-            "/sys/fs/cgroup/memory.max"
-        )
-    }
-
